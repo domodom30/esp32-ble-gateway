@@ -263,7 +263,7 @@
 
     <!-- Confirmation modal -->
     <div v-if="dialog.open" class="modal-backdrop" @click.self="closeDialog">
-      <modal class="modal" role="dialog" aria-modal="true" :aria-label="dialog.title">
+      <div class="modal" role="dialog" aria-modal="true" :aria-label="dialog.title">
         <h2 :class="{ danger: dialog.danger }">{{ dialog.title }}</h2>
         <p>{{ dialog.message }}</p>
         <div v-if="ota.uploading" class="progress" aria-label="Upload progress">
@@ -279,18 +279,18 @@
             <span>{{ dialog.confirmLabel }}</span>
           </button>
         </div>
-      </modal>
+      </div>
     </div>
 
     <!-- Reboot overlay -->
     <div v-if="reboot.active" class="modal-backdrop">
-      <modal class="modal" role="status">
+      <div class="modal" role="status">
         <div class="spinner" style="margin:0 auto"></div>
         <h2>{{ reboot.title }}</h2>
         <p>{{ reboot.seconds > 0 ? t('reboot.redirecting', { s: reboot.seconds }) : t('reboot.waiting') }}</p>
         <p v-if="reboot.note" class="hint">{{ reboot.note }}</p>
         <a class="btn btn-primary" :href="reboot.url">{{ t('reboot.openNow') }}</a>
-      </modal>
+      </div>
     </div>
 
     <!-- Toasts -->
@@ -651,6 +651,11 @@ function isConnLost(e) {
   return e && (e.kind === 'timeout' || e.kind === 'network')
 }
 
+// Every POST must carry this header: the firmware rejects it otherwise (CSRF
+// guard — a cross-site form cannot set a custom header).
+const ACTION_HEADER = { 'X-Gateway-Action': '1' }
+const ACTION = { method: 'POST', headers: ACTION_HEADER }
+
 // fetch wrapper: aborts on timeout and maps failures to readable messages
 async function apiFetch(url, opts = {}) {
   const ctrl = new AbortController()
@@ -768,6 +773,14 @@ async function loadConfig() {
     ipStatic.value    = static_ip.value !== ''
     mac.value         = data.mac         ?? ''
     fwVersion.value   = data.fw_version  ?? ''
+    // LED2 state comes with /config (one request, one TLS session). Older
+    // firmware without these fields: fall back to GET /led2.
+    if (typeof data.led2_enabled === 'boolean') {
+      led2Enabled.value = data.led2_enabled
+      led2Connected.value = data.led2_connected
+    } else {
+      loadLed2()
+    }
     online.value   = true
     ready.value    = true
   } catch (e) {
@@ -830,7 +843,7 @@ async function saveConfig() {
   try {
     const res = await apiFetch('/config', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...ACTION_HEADER },
       body: JSON.stringify(payload),
     })
     const text = await res.text()
@@ -873,7 +886,7 @@ async function toggleLed2(next) {
   try {
     const res = await apiFetch('/led2', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...ACTION_HEADER },
       body: JSON.stringify({ enabled: next }),
     })
     const data = await res.json()
@@ -939,7 +952,7 @@ async function doRestart() {
   sysBusy.value = true
   errors.value = []
   try {
-    await apiFetch('/restart')
+    await apiFetch('/restart', ACTION)
   } catch (e) {
     // Connexion coupée = l'ESP32 redémarre (attendu) ; sinon vraie erreur.
     if (!isConnLost(e)) {
@@ -957,7 +970,7 @@ async function doFactoryReset() {
   sysBusy.value = true
   errors.value = []
   try {
-    await apiFetch('/factoryReset')
+    await apiFetch('/factoryReset', ACTION)
   } catch (e) {
     // Connexion coupée = l'ESP32 redémarre (attendu) ; sinon vraie erreur.
     if (!isConnLost(e)) {
@@ -996,6 +1009,7 @@ function uploadFirmware(file) {
     xhr.withCredentials = true
     xhr.timeout = 120000
     xhr.setRequestHeader('Content-Type', 'application/octet-stream')
+    xhr.setRequestHeader('X-Gateway-Action', ACTION_HEADER['X-Gateway-Action'])
     // Une fois tout le binaire transmis, si la connexion tombe sans réponse
     // c'est que l'ESP32 a flashé puis redémarré : succès, pas une erreur.
     let uploaded = false
@@ -1023,7 +1037,7 @@ async function doFlash() {
     // Libère la pile BLE côté ESP32 avant l'upload : sans ça, le heap est trop
     // bas pour absorber le flux TLS et l'upload gèle vers ~35 %.
     ota.preparing = true
-    await apiFetch('/update/prepare')
+    await apiFetch('/update/prepare', ACTION)
     ota.preparing = false
     ota.uploading = true
     await uploadFirmware(fwFile.value)
@@ -1053,7 +1067,7 @@ try {
 } catch (_) { /* ignore */ }
 applyLocale()
 
-onMounted(() => { loadConfig(); loadLed2() })
+onMounted(() => { loadConfig() })
 </script>
 
 <style>

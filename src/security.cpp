@@ -117,12 +117,13 @@ size_t Security::decrypt(const uint8_t IV[BLOCK_SIZE], const uint8_t *data, size
   return dataLength;
 }
 
-uint8_t Security::fromHex(const char *data, const size_t dataLength, uint8_t *out)
+size_t Security::fromHex(const char *data, const size_t dataLength, uint8_t *out)
 {
-  uint8_t outLen = dataLength / 2;
+  // size_t: BLE values reach 512 bytes, a uint8_t length would truncate
+  const size_t outLen = dataLength / 2;
   char tmp[3];
   tmp[2] = '\0';
-  for (int i = 0; i < outLen; i++)
+  for (size_t i = 0; i < outLen; i++)
   {
     tmp[0] = data[i * 2];
     tmp[1] = data[i * 2 + 1];
@@ -133,9 +134,10 @@ uint8_t Security::fromHex(const char *data, const size_t dataLength, uint8_t *ou
   return outLen;
 }
 
-uint8_t Security::toHex(const uint8_t *data, const size_t dataLength, char *out)
+size_t Security::toHex(const uint8_t *data, const size_t dataLength, char *out)
 {
-  for (uint8_t i = 0; i < dataLength; i++)
+  // size_t index: a uint8_t index never reaches dataLength > 255 (endless loop)
+  for (size_t i = 0; i < dataLength; i++)
   {
     uint8_t nib1 = (data[i] >> 4) & 0x0F;
     uint8_t nib2 = (data[i] >> 0) & 0x0F;

@@ -1,11 +1,12 @@
 #ifndef ESP_GW_BLE_API_H
 #define ESP_GW_BLE_API_H
 
-#define CONFIG_BT_NIMBLE_ROLE_PERIPHERAL_DISABLED
-#define CONFIG_BT_NIMBLE_ROLE_BROADCASTER_DISABLED
+// NimBLE configuration (roles, CONFIG_BT_NIMBLE_MAX_CONNECTIONS) is set in
+// platformio.ini build_flags: NimBLE is compiled as a separate library, so
+// #defines placed here would only affect this project's files, not NimBLE.
 
 #ifndef MAX_CLIENT_CONNECTIONS
-#define MAX_CLIENT_CONNECTIONS 5
+#define MAX_CLIENT_CONNECTIONS 3
 #endif
 
 // BLE scan duty cycle (ms, NimBLE 2.x). Default ~90% is aggressive and is a
@@ -25,10 +26,11 @@
 #define ESP_GW_ADDR_TYPE_CACHE_MAX 128
 #endif
 
-#define CONFIG_BT_NIMBLE_MAX_CONNECTIONS MAX_CLIENT_CONNECTIONS
-
 #include <Arduino.h>
 #include <NimBLEDevice.h>
+
+static_assert(MAX_CLIENT_CONNECTIONS <= CONFIG_BT_NIMBLE_MAX_CONNECTIONS,
+              "MAX_CLIENT_CONNECTIONS exceeds the NimBLE connection limit");
 #include <esp_bt_defs.h>
 #include <functional>
 #include "util.h"

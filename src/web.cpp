@@ -145,6 +145,25 @@ static bool isValidIPv4(const char *s)
   return *s == '\0';
 }
 
+// CSRF guard for every state-changing route. POST alone is not enough: a page on
+// another site can auto-submit a cross-origin <form method=post>, and the
+// browser attaches the cached Basic Auth credentials. A custom header cannot
+// be set by a form, and a cross-origin fetch carrying one needs a CORS
+// preflight that this server never grants. Replies 403 itself on failure.
+static bool requireActionHeader(HTTPRequest *req, HTTPResponse *res)
+{
+  if (req->getHeader("X-Gateway-Action") == "1")
+  {
+    return true;
+  }
+  Serial.println("Action rejected: missing X-Gateway-Action header");
+  res->setStatusCode(403);
+  res->setStatusText("Forbidden");
+  res->setHeader("Content-Type", "text/plain");
+  res->println("403 Missing X-Gateway-Action header");
+  return false;
+}
+
 bool WebManager::init()
 {
   if (!initCertificate())
@@ -155,14 +174,17 @@ bool WebManager::init()
 
   serverSecure = new HTTPSServer(cert, ESP_GW_WEBSERVER_SECURE_PORT, 1);
   serverSecure->addMiddleware(middlewareAuthentication);
+  // GET routes only read. Every POST route changes state and requires the
+  // X-Gateway-Action header (see requireActionHeader), so another site cannot
+  // trigger it through the browser's cached Basic Auth credentials.
   serverSecure->registerNode(new ResourceNode("/", "GET", handleHome));
   serverSecure->registerNode(new ResourceNode("/config", "GET", handleConfigGet));
   serverSecure->registerNode(new ResourceNode("/config", "POST", handleConfigSet));
   serverSecure->registerNode(new ResourceNode("/led2", "GET", handleLed2Get));
   serverSecure->registerNode(new ResourceNode("/led2", "POST", handleLed2Set));
-  serverSecure->registerNode(new ResourceNode("/factoryReset", "GET", handleFactoryReset));
-  serverSecure->registerNode(new ResourceNode("/restart", "GET", handleRestart));
-  serverSecure->registerNode(new ResourceNode("/update/prepare", "GET", handleOtaPrepare));
+  serverSecure->registerNode(new ResourceNode("/factoryReset", "POST", handleFactoryReset));
+  serverSecure->registerNode(new ResourceNode("/restart", "POST", handleRestart));
+  serverSecure->registerNode(new ResourceNode("/update/prepare", "POST", handleOtaPrepare));
   serverSecure->registerNode(new ResourceNode("/update", "POST", handleOtaUpdate));
   serverSecure->setDefaultNode(new ResourceNode("", "", handleNotFound));
   serverSecure->start();
@@ -290,6 +312,20 @@ void WebManager::middlewareAuthentication(HTTPRequest *req, HTTPResponse *res, s
 
 void WebManager::handleHome(HTTPRequest *req, HTTPResponse *res)
 {
+  // Revalidation: the page only changes with the firmware, so a browser that
+  // already holds this version gets an empty 304. Unlike the ~35 KB page (which
+  // overflows the keep-alive buffer and forces Connection: close), the 304 fits
+  // it, so the following GET /config reuses the same TLS session.
+  res->setHeader("ETag", INDEX_HTML_GZ_ETAG);
+  // no-cache = cache but revalidate on every visit (picks up a new UI at once)
+  res->setHeader("Cache-Control", "no-cache");
+  if (req->getHeader("If-None-Match") == INDEX_HTML_GZ_ETAG)
+  {
+    res->setStatusCode(304);
+    res->setStatusText("Not Modified");
+    return;
+  }
+
   res->setHeader("Content-Type", "text/html");
   res->setHeader("Content-Encoding", "gzip");
 
@@ -303,8 +339,9 @@ void WebManager::handleHome(HTTPRequest *req, HTTPResponse *res)
 
 void WebManager::handleConfigGet(HTTPRequest *req, HTTPResponse *res)
 {
+  // No Connection: close: the JSON fits the keep-alive buffer, so the browser
+  // can reuse this TLS session (a new handshake costs ~0.5-1.5 s on the ESP32).
   res->setHeader("Content-Type", "application/json");
-  res->setHeader("Connection", "close");
 
   JsonDocument config;
   config["name"] = GwSettings::getName();
@@ -332,6 +369,10 @@ void WebManager::handleConfigGet(HTTPRequest *req, HTTPResponse *res)
   // Read-only, informational (ignored by handleConfigSet)
   config["mac"] = WiFi.macAddress();
   config["fw_version"] = FW_VERSION;
+  // LED2 state, so the UI loads everything in one request (GET /led2 is kept
+  // for compatibility)
+  config["led2_enabled"] = GwSettings::getLed2Enabled();
+  config["led2_connected"] = NobleApi::isHaConnected();
 
   sendJson(res, config);
   config.clear();
@@ -342,6 +383,10 @@ void WebManager::handleConfigGet(HTTPRequest *req, HTTPResponse *res)
 void WebManager::handleConfigSet(HTTPRequest *req, HTTPResponse *res)
 {
   res->setHeader("Connection", "close");
+  if (!requireActionHeader(req, res))
+  {
+    return;
+  }
 
   JsonDocument config;
   if (!readJsonBody(req, res, config))
@@ -499,7 +544,6 @@ void WebManager::handleConfigSet(HTTPRequest *req, HTTPResponse *res)
 void WebManager::handleLed2Get(HTTPRequest *req, HTTPResponse *res)
 {
   res->setHeader("Content-Type", "application/json");
-  res->setHeader("Connection", "close");
 
   JsonDocument doc;
   doc["enabled"] = GwSettings::getLed2Enabled();
@@ -510,8 +554,10 @@ void WebManager::handleLed2Get(HTTPRequest *req, HTTPResponse *res)
 
 void WebManager::handleLed2Set(HTTPRequest *req, HTTPResponse *res)
 {
-  res->setHeader("Connection", "close");
-
+  if (!requireActionHeader(req, res))
+  {
+    return;
+  }
   JsonDocument doc;
   if (!readJsonBody(req, res, doc))
   {
@@ -541,6 +587,10 @@ void WebManager::handleLed2Set(HTTPRequest *req, HTTPResponse *res)
 
 void WebManager::handleFactoryReset(HTTPRequest *req, HTTPResponse *res)
 {
+  if (!requireActionHeader(req, res))
+  {
+    return;
+  }
   GwSettings::clear();
   res->setHeader("Content-Type", "text/html");
   res->setHeader("Connection", "close");
@@ -554,6 +604,10 @@ void WebManager::handleFactoryReset(HTTPRequest *req, HTTPResponse *res)
 
 void WebManager::handleRestart(HTTPRequest *req, HTTPResponse *res)
 {
+  if (!requireActionHeader(req, res))
+  {
+    return;
+  }
   res->setHeader("Content-Type", "text/plain");
   res->setHeader("Connection", "close");
   res->setStatusCode(200);
@@ -571,6 +625,10 @@ void WebManager::handleRestart(HTTPRequest *req, HTTPResponse *res)
 // réinitialisé au prochain boot (NobleApi::init), juste après le reboot post-OTA.
 void WebManager::handleOtaPrepare(HTTPRequest *req, HTTPResponse *res)
 {
+  if (!requireActionHeader(req, res))
+  {
+    return;
+  }
   res->setHeader("Content-Type", "text/plain");
   res->setHeader("Connection", "close");
 
@@ -592,6 +650,11 @@ void WebManager::handleOtaUpdate(HTTPRequest *req, HTTPResponse *res)
 {
   res->setHeader("Content-Type", "text/plain");
   res->setHeader("Connection", "close");
+  // checked before Update.begin(): a rejected upload never touches the flash
+  if (!requireActionHeader(req, res))
+  {
+    return;
+  }
 
   size_t contentLength = req->getContentLength();
   size_t freeSpace = ESP.getFreeSketchSpace();

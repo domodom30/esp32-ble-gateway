@@ -282,12 +282,22 @@ void NobleApi::onWsEvent(uint8_t client, WStype_t type, uint8_t *payload, size_t
                 // handler — and the WebSocket — never blocks for ~seconds.
                 if (clientCanConnect(client, peripheralUuid))
                 {
-                  addClient(peripheralUuid, client); // reserve the slot
                   ConnReq req = {client, peripheralUuid};
-                  if (connReqQueue == nullptr || xQueueSend(connReqQueue, &req, 0) != pdTRUE)
+                  // reserve the slot once: a repeated connect from the same
+                  // client must not occupy a second slot for this peripheral
+                  const bool reservedNow = !clientConnected(client, peripheralUuid);
+                  if (reservedNow && !addClient(peripheralUuid, client))
+                  {
+                    // connection table full
+                    sendDisconnected(client, peripheralUuid, "busy");
+                  }
+                  else if (connReqQueue == nullptr || xQueueSend(connReqQueue, &req, 0) != pdTRUE)
                   {
                     // worker queue full: release the reservation and report busy
-                    delClient(peripheralUuid);
+                    if (reservedNow)
+                    {
+                      delClient(peripheralUuid);
+                    }
                     sendDisconnected(client, peripheralUuid, "busy");
                   }
                 }
@@ -502,6 +512,15 @@ void NobleApi::checkAuth(uint8_t client, const char *response)
 {
   // check response length
   const size_t responseLength = strlen(response);
+  // Bound the stack buffers below before decoding: a correctly encrypted token
+  // is at most the token plus one padding block, so anything longer cannot
+  // authenticate and is ignored like any other malformed response.
+  const size_t maxResponseLength = 2 * (GwSettings::getBleTokenLen() + 2 * BLOCK_SIZE);
+  if (responseLength > maxResponseLength)
+  {
+    Serial.printf("[%u] Auth response too long (%u), ignored\n", client, (unsigned)responseLength);
+    return;
+  }
   if (responseLength % BLOCK_SIZE == 0)
   {
     if (!isEmptyChallenge(challenges[client]))
@@ -836,7 +855,7 @@ uint8_t NobleApi::getClient(BLEPeripheralID id)
   {
     for (auto i = 0; i < MAX_CLIENT_CONNECTIONS; i++)
     {
-      if (peripheralConnections[i].id == id)
+      if (peripheralConnections[i].client != INVALID_CLIENT && peripheralConnections[i].id == id)
       {
         return peripheralConnections[i].client;
       }
@@ -851,10 +870,13 @@ void NobleApi::delClient(BLEPeripheralID id)
   {
     for (auto i = 0; i < MAX_CLIENT_CONNECTIONS; i++)
     {
-      if (peripheralConnections[i].id == id)
+      // freed slots keep their stale id: match occupied slots only, and stop
+      // at the first hit so the counter is decremented once per connection
+      if (peripheralConnections[i].client != INVALID_CLIENT && peripheralConnections[i].id == id)
       {
         peripheralConnections[i].client = INVALID_CLIENT;
         activeConnections--;
+        return;
       }
     }
   }

@@ -68,6 +68,11 @@ void BLEApi::init()
     bleScan = NimBLEDevice::getScan();
     _advertisedDeviceCallback = new myAdvertisedDeviceCallbacks();
     bleScan->setScanCallbacks(_advertisedDeviceCallback, true);
+    // Results are consumed only through the callback: do not store them.
+    // NimBLE 2.x default (0xFF) keeps every device seen until the scan stops,
+    // and the scan here is continuous, so rotating random MACs (phones,
+    // watches) would grow and fragment the heap for hours.
+    bleScan->setMaxResults(0);
     // NimBLE 2.x : setInterval/setWindow sont en millisecondes (et non plus en
     // unités 0,625 ms). Scan quasi-continu (duty 90 %) pour une découverte
     // rapide des advertisements « newEvents ». Sûr car connect() stoppe le
@@ -127,7 +132,6 @@ bool BLEApi::stopScanInternal()
     bleScan->stop(); // this does not call the callback onScanFinished
     bleScan->clearResults();
     _isScanning = false;
-    vTaskDelay(100 / portTICK_PERIOD_MS);
     Serial.println("BLE Scan stopped");
     return true;
   }
@@ -215,7 +219,10 @@ bool BLEApi::connect(BLEPeripheralID id)
   NimBLEAddress address = addressFromId(id);
 
   bool connected = false;
-  int8_t retry = 5;
+  // 3 attempts of 5 s: NimBLE 2.x already retries internally on 0x3E
+  // (connection failed to be established), and every other connection waits
+  // while this one runs, so a long retry loop outlives the client's timeout.
+  int8_t retry = 3;
   log_i("Connect attempt start");
   peripheral = NimBLEDevice::createClient();
   peripheral->setConnectTimeout(5000); // 5 s (NimBLE 2.x: ms) — feedback d'échec plus rapide
@@ -255,10 +262,16 @@ bool BLEApi::connect(BLEPeripheralID id)
       }
     }
   } while (!connected && retry > 0);
+  if (connected && !addConnection(id, peripheral))
+  {
+    // no free slot: a client we cannot track would never be released
+    log_e("Connection table full, dropping [%s]\n", address.toString().c_str());
+    peripheral->setClientCallbacks(nullptr);
+    connected = false;
+  }
   if (connected)
   {
     log_i("Connected to [%s][%d]\n", address.toString().c_str(), retry);
-    addConnection(id, peripheral);
   }
   else
   {
@@ -334,7 +347,7 @@ std::string BLEApi::readCharacteristic(BLEPeripheralID id, const std::string &se
     if (remoteService != nullptr)
     {
       NimBLERemoteCharacteristic *remoteCharacteristic = remoteService->getCharacteristic(BLEUUID(characteristic));
-      if (remoteCharacteristic->canRead())
+      if (remoteCharacteristic != nullptr && remoteCharacteristic->canRead())
       {
         return remoteCharacteristic->readValue();
       }
@@ -354,7 +367,7 @@ bool BLEApi::notifyCharacteristic(BLEPeripheralID id, const std::string &service
       if (remoteService != nullptr)
       {
         NimBLERemoteCharacteristic *remoteCharacteristic = remoteService->getCharacteristic(BLEUUID(characteristic));
-        if (remoteCharacteristic->canNotify())
+        if (remoteCharacteristic != nullptr && remoteCharacteristic->canNotify())
         {
           if (notify)
           {
@@ -383,7 +396,7 @@ bool BLEApi::writeCharacteristic(BLEPeripheralID id, const std::string &service,
       if (remoteService != nullptr)
       {
         NimBLERemoteCharacteristic *remoteCharacteristic = remoteService->getCharacteristic(BLEUUID(characteristic));
-        if (remoteCharacteristic->canWrite() || remoteCharacteristic->canWriteNoResponse())
+        if (remoteCharacteristic != nullptr && (remoteCharacteristic->canWrite() || remoteCharacteristic->canWriteNoResponse()))
         {
           remoteCharacteristic->writeValue(data, length, !withoutResponse);
           return true;
@@ -550,7 +563,7 @@ NimBLEClient *BLEApi::getConnection(BLEPeripheralID id)
   {
     for (auto i = 0; i < MAX_CLIENT_CONNECTIONS; i++)
     {
-      if (connections[i].id == id)
+      if (connections[i].device != nullptr && connections[i].id == id)
       {
         return connections[i].device;
       }
@@ -565,10 +578,13 @@ void BLEApi::delConnection(BLEPeripheralID id)
   {
     for (auto i = 0; i < MAX_CLIENT_CONNECTIONS; i++)
     {
-      if (connections[i].id == id)
+      // freed slots keep their stale id: match occupied slots only, and stop
+      // at the first hit so the counter is decremented once per connection
+      if (connections[i].device != nullptr && connections[i].id == id)
       {
         connections[i].device = nullptr;
         activeConnections--;
+        return;
       }
     }
   }
