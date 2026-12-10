@@ -22,6 +22,13 @@ function dropUncompressedHtml() {
 }
 
 export default defineConfig({
+  // Compile-time Vue feature flags: the app uses <script setup> only, so the
+  // Options API and production devtools/hydration diagnostics can be dropped.
+  define: {
+    __VUE_OPTIONS_API__: 'false',
+    __VUE_PROD_DEVTOOLS__: 'false',
+    __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: 'false'
+  },
   plugins: [
     vue(),
     viteSingleFile(),

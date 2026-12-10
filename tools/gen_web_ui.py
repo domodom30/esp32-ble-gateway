@@ -9,6 +9,7 @@ mappée (cache/XIP), et non via SPIFFS. Cela évite le deadlock spi_flash_read
 inter-cœurs qui figeait la tâche loop() en servant la page d'accueil après un
 reboot OTA, et fait que l'OTA met à jour l'UI en même temps que le firmware.
 """
+import hashlib
 import os
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -35,6 +36,11 @@ def main() -> None:
     lines.append("};")
     lines.append("")
     lines.append("static const unsigned INDEX_HTML_GZ_LEN = %d;" % len(data))
+    # Content hash used as HTTP ETag: lets the browser revalidate the cached
+    # page with a 304 (no body, fits the keep-alive buffer) instead of
+    # downloading it again. Changes whenever the page content changes.
+    etag = hashlib.sha256(data).hexdigest()[:16]
+    lines.append('static const char INDEX_HTML_GZ_ETAG[] = "\\"%s\\"";' % etag)
     lines.append("")
     lines.append("#endif")
 
